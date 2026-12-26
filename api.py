@@ -7,6 +7,7 @@ import ipaddress  # Reject initially non-public network destinations.
 import json  # Read and return JSON API data.
 import mimetypes  # Determine the downloaded file's content type.
 import os  # Read server-only environment settings.
+import re  # Remove URLs and control characters from diagnostic output.
 import select  # Relay traffic through guarded HTTPS tunnels.
 import secrets  # Generate per-download proxy credentials.
 import signal  # Stop timed-out downloader processes.
@@ -16,6 +17,7 @@ import sys  # Use the same Python interpreter as the server.
 import tempfile  # Isolate and clean up temporary media files.
 import threading  # Restrict concurrent requests.
 import time  # Track rate limits and download timeouts.
+from importlib.metadata import PackageNotFoundError, version as package_version  # Report the installed yt-dlp package version.
 from contextlib import contextmanager  # Cleanly start and stop the temporary proxy.
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # Provide the guarded local proxy.
 from pathlib import Path  # Handle files without trusting user-supplied paths.
@@ -215,8 +217,46 @@ def stop_process(process):  # Stop yt-dlp and any child processes on timeout.
     process.wait()  # Reap the child process.
 
 
+MAX_DIAGNOSTIC_BYTES = 256 * 1024  # Limit temporary diagnostic output per job.
+
+
+def classify_downloader_error(stderr):  # Translate downloader output into a safe actionable error.
+    message = stderr.lower()  # Compare messages without relying on letter case.
+    if any(text in message for text in ("proxy authentication required", "407 proxy", "tunnel connection failed", "proxyerror", "destination unavailable or blocked")):  # Detect failure inside the guarded connection path.
+        return "Network guard: the downloader could not establish an allowed HTTPS connection to the source."  # Preserve network protection while explaining the failure.
+    if any(text in message for text in ("no module named yt_dlp", "no such option", "unrecognized arguments", "unknown option")):  # Detect installation or command-line problems.
+        return "Configuration: the installed yt-dlp package is missing or incompatible with this API configuration."  # Point the administrator toward the dependency setup.
+    if any(text in message for text in ("sign in to confirm", "not a bot", "login required", "log in", "requires authentication", "members-only", "private video", "age-restricted", "not available in your country", "drm protected", "drm-protected")):  # Recognize explicit source access restrictions.
+        return "Source restriction: the media provider requires sign-in, verification, or additional authorized access. The API does not bypass these restrictions."  # Avoid bypassing source restrictions.
+    if any(text in message for text in ("http error 429", "429 too many requests", "too many requests")):  # Recognize provider-side rate limiting.
+        return "Source rate limit: the media provider is refusing additional requests. Wait and try an authorized source later."  # Explain temporary rate limiting.
+    if any(text in message for text in ("javascript runtime", "js runtime", "yt-dlp-ejs", "javascript challenge", "challenge solving failed")):  # Recognize runtime or extraction warnings.
+        return "Extraction dependency: yt-dlp reports a missing or incompatible JavaScript runtime or extraction component."  # Identify an actual runtime-related diagnostic.
+    if any(text in message for text in ("requested format is not available", "no video formats found", "only images are available", "no suitable formats", "no formats available")):  # Recognize unavailable formats.
+        return "Format unavailable: the source did not offer a single supported media file to this test API."  # Explain the API's pre-merged format restriction.
+    if any(text in message for text in ("http error 403", "403 forbidden", "access denied", "http error 401")):  # Recognize source-side access rejection.
+        return "Source access denied: the media provider refused the request from the hosting server."  # Do not guess why access was denied.
+    if "unsupported url" in message or "unsupported site" in message:  # Identify an unsupported extractor.
+        return "Unsupported source: this URL is not supported by the installed yt-dlp version."  # Explain compatibility failure.
+    if any(text in message for text in ("video unavailable", "http error 404", "not found", "this video is unavailable", "removed by")):  # Recognize unavailable source content.
+        return "Source unavailable: the linked media is unavailable to the downloader."  # Avoid speculating about deletion or privacy.
+    if any(text in message for text in ("timed out", "connection refused", "network is unreachable", "name resolution", "certificate verify failed", "unable to download webpage")):  # Recognize ordinary connection problems.
+        return "Source connection failure: the hosting server could not complete the media provider connection."  # Explain transport failure without bypass advice.
+    return "Downloader error: an unclassified yt-dlp failure occurred. Check the sanitized diagnostic in Render Logs."  # Avoid hiding unknown errors behind a misleading diagnosis.
+
+
+def diagnostic_log(stderr, temporary, proxy_url):  # Log a bounded, sanitized diagnostic for the server administrator.
+    clean = stderr[-8192:]  # Retain only the last portion of the downloader's output.
+    for secret in [proxy_url, temporary] + TOKENS:  # Remove local paths and known API/proxy credentials.
+        if secret:  # Ignore empty values.
+            clean = clean.replace(secret, "[redacted]")  # Prevent known secrets from appearing in logs.
+    clean = re.sub(r"https?://\S+", "[redacted URL]", clean)  # Remove URLs and their potentially sensitive query strings.
+    clean = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", clean)  # Strip non-printable control characters.
+    lines = [line[:350] for line in clean.splitlines() if line.strip()]  # Bound each line for server log readability.
+    print("LinkDrop downloader diagnostic:", " | ".join(lines[-8:]) or "(No diagnostic output)", file=sys.stderr, flush=True)  # Print sanitized output only to Render logs.
+
 def download_media(url):  # Download a single authorized file with strict testing limits.
-    with guarded_proxy() as proxy, tempfile.TemporaryDirectory(prefix="linkdrop-") as temporary:  # Create an isolated working directory.
+    with guarded_proxy() as proxy, tempfile.TemporaryDirectory(prefix="linkdrop-") as temporary, tempfile.TemporaryFile(mode="w+b") as diagnostics:  # Keep media and private temporary diagnostics isolated.
         directory = Path(temporary)  # Convert the working directory to a pathlib object.
         command = [  # Build an argument list without accepting user-provided command flags.
             sys.executable, "-m", "yt_dlp",  # Execute the installed yt-dlp Python package.
@@ -226,12 +266,12 @@ def download_media(url):  # Download a single authorized file with strict testin
             "--format", "b[ext=mp4]/b",  # Prefer a single pre-merged MP4; allow another single-file format as fallback.
             "--max-filesize", str(MAX_BYTES),  # Limit downloads with a known media size.
             "--socket-timeout", "15", "--retries", "1", "--fragment-retries", "1",  # Reduce waiting and repeat requests.
-            "--restrict-filenames", "--quiet", "--no-warnings",  # Sanitize filenames and keep logs compact.
+            "--restrict-filenames", "--quiet",  # Sanitize filenames while retaining diagnostic warnings on stderr.
             "--output", str(directory / "%(title).100B [%(id).30B].%(ext)s"),  # Store files only under the temporary output path.
             "--", url,  # Treat the supplied URL as data, not command-line options.
         ]  # Finish constructing yt-dlp arguments.
         child_env = {"PATH": os.defpath, "HOME": str(directory), "TMPDIR": str(directory), "LANG": "C.UTF-8", "PYTHONNOUSERSITE": "1", "HTTP_PROXY": proxy.proxy_url, "HTTPS_PROXY": proxy.proxy_url, "ALL_PROXY": proxy.proxy_url, "NO_PROXY": ""}  # Do not forward server credentials to the child and configure its standard proxy environment.
-        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=directory, env=child_env)  # Start yt-dlp with a restricted environment and working directory.
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=diagnostics, start_new_session=True, cwd=directory, env=child_env)  # Start yt-dlp with a restricted environment and working directory.
         deadline = time.monotonic() + MAX_SECONDS  # Set the deadline for completing the operation.
         try:  # Watch for completion, timeouts, and oversized temporary files.
             while process.poll() is None:  # Continue until the child process exits.
@@ -239,6 +279,8 @@ def download_media(url):  # Download a single authorized file with strict testin
                     raise RuntimeError("The download exceeded the network traffic limit.")  # Stop excessive traffic.
                 if time.monotonic() >= deadline:  # Stop excessively long requests.
                     raise RuntimeError("The download exceeded the 90-second test limit.")  # Return a clear timeout error.
+                if os.fstat(diagnostics.fileno()).st_size > MAX_DIAGNOSTIC_BYTES:  # Keep error logging bounded.
+                    raise RuntimeError("The downloader exceeded the diagnostic output limit.")  # Stop excessive process output.
                 size = sum(item.stat().st_size for item in directory.iterdir() if item.is_file())  # Estimate current temporary file size.
                 if size > MAX_BYTES:  # Stop large outputs, including partial files.
                     raise RuntimeError("The file exceeds the 25 MiB test limit.")  # Reject oversized output.
@@ -246,7 +288,11 @@ def download_media(url):  # Download a single authorized file with strict testin
             if proxy.stopping.is_set():  # Check for an interrupted tunnel even if the subprocess has exited.
                 raise RuntimeError("The download exceeded the network traffic limit.")  # Reject incomplete output.
             if process.returncode != 0:  # Verify successful yt-dlp execution.
-                raise RuntimeError("The source could not be downloaded. It may be unsupported or restricted.")  # Do not reveal internal process output.
+                length = os.fstat(diagnostics.fileno()).st_size  # Determine the captured diagnostic size.
+                diagnostics.seek(max(0, length - MAX_DIAGNOSTIC_BYTES))  # Read only a bounded diagnostic tail.
+                stderr = diagnostics.read(MAX_DIAGNOSTIC_BYTES).decode("utf-8", errors="replace")  # Decode error and warning messages safely.
+                diagnostic_log(stderr, temporary, proxy.proxy_url)  # Preserve bounded sanitized output in the administrator's Render logs.
+                raise RuntimeError(classify_downloader_error(stderr))  # Return the actual recognized error category to the browser.
             files = [item for item in directory.iterdir() if item.is_file() and not item.name.endswith((".part", ".ytdl", ".temp"))]  # Identify completed files.
             if len(files) != 1:  # Require exactly one completed media file.
                 raise RuntimeError("No single media file was produced.")  # Explain the missing or ambiguous output.
@@ -277,7 +323,11 @@ def app(environ, start_response):  # Main WSGI application served by Gunicorn.
         return respond(status, json.dumps(data).encode("utf-8"), "application/json; charset=utf-8")  # Serialize data safely.
 
     if path in ("/", "/health") and method == "GET":  # Provide the Render health check endpoint.
-        return json_response("200 OK", {"status": "ok", "service": "LinkDrop API", "version": "3", "source_mode": "all-public-https" if ALL_PUBLIC_SOURCES else "allowlist", "cors_mode": "all-origins" if ALLOW_ANY_ORIGIN else "allowlist"})  # Confirm the server is reachable.
+        try:  # Check the installed downloader package version without contacting any external source.
+            downloader_version = package_version("yt-dlp")  # Read local package metadata.
+        except PackageNotFoundError:  # Handle a missing dependency.
+            downloader_version = "not-installed"  # Report a missing package.
+        return json_response("200 OK", {"status": "ok", "service": "LinkDrop API", "version": "4", "yt_dlp": downloader_version, "source_mode": "all-public-https" if ALL_PUBLIC_SOURCES else "allowlist", "cors_mode": "all-origins" if ALLOW_ANY_ORIGIN else "allowlist"})  # Confirm the server is reachable.
     if path != "/api/download":  # Reject unknown API endpoints.
         return json_response("404 Not Found", {"error": "Endpoint not found."})  # Return a clear 404.
     if origin and not allowed:  # Refuse other origins only when in explicit origin-allowlist mode.
