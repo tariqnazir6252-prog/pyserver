@@ -29,7 +29,8 @@ except ValueError:  # Handle malformed administrator configuration.
 TOKENS = [value for value in ([TOKEN] + (list(token_map.values()) if isinstance(token_map, dict) else [])) if isinstance(value, str) and len(value) >= 32]  # Accept only configured strong tokens.
 MEDIA_HOSTS = {host.strip().lower() for host in os.getenv("ALLOWED_MEDIA_HOSTS", "").split(",") if host.strip()}  # Set ALL to allow public HTTPS source hosts or list exact hostnames.
 ALL_PUBLIC_SOURCES = "all" in MEDIA_HOSTS or "*" in MEDIA_HOSTS  # Enable broad public-source mode only when explicitly configured.
-ORIGINS = {origin.strip().rstrip("/") for origin in os.getenv("FRONTEND_ORIGIN", "").split(",") if origin.strip()}  # Allow only configured browser origins.
+ORIGINS = {origin.strip().rstrip("/") for origin in os.getenv("FRONTEND_ORIGIN", "ALL").split(",") if origin.strip()}  # ALL permits any website, while a list optionally restricts origins.
+ALLOW_ANY_ORIGIN = any(origin.upper() in ("ALL", "*") for origin in ORIGINS)  # Enable universal CORS explicitly without enabling unauthenticated downloads.
 if os.getenv("RENDER_EXTERNAL_URL"):  # Check whether Render supplied the service's own public URL.
     ORIGINS.add(os.environ["RENDER_EXTERNAL_URL"].rstrip("/"))  # Allow requests from the service origin when explicitly used there.
 MAX_BYTES = 25 * 1024 * 1024  # Restrict each file to 25 MiB for low-traffic testing.
@@ -262,10 +263,11 @@ def app(environ, start_response):  # Main WSGI application served by Gunicorn.
     method = environ.get("REQUEST_METHOD", "GET")  # Read the HTTP request method.
     path = environ.get("PATH_INFO", "/")  # Read the requested endpoint.
     origin = environ.get("HTTP_ORIGIN", "")  # Read the requesting browser's origin.
-    allowed = origin in ORIGINS  # Check the exact browser origin.
+    allowed = ALLOW_ANY_ORIGIN or origin in ORIGINS  # Accept every browser origin in ALL mode, otherwise match an exact configured origin.
     common = [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("Vary", "Origin")]  # Include common security and cache headers.
-    if allowed:  # Add CORS headers only for explicitly approved origins.
-        common.extend([("Access-Control-Allow-Origin", origin), ("Access-Control-Allow-Methods", "POST, GET, OPTIONS"), ("Access-Control-Allow-Headers", "Authorization, Content-Type"), ("Access-Control-Expose-Headers", "Content-Disposition")])  # Allow the browser to call the API and read the filename.
+    if ALLOW_ANY_ORIGIN or (origin and allowed):  # Send CORS permission in universal mode or for a configured exact origin.
+        cors_origin = "*" if ALLOW_ANY_ORIGIN else origin  # Permit all locations without relying on cookies or ambient credentials.
+        common.extend([("Access-Control-Allow-Origin", cors_origin), ("Access-Control-Allow-Methods", "POST, GET, OPTIONS"), ("Access-Control-Allow-Headers", "Authorization, Content-Type"), ("Access-Control-Expose-Headers", "Content-Disposition")])  # Allow the frontend to preflight token requests and read the filename.
 
     def respond(status, body, content_type, extra=()):  # Return raw response bytes through WSGI.
         start_response(status, common + [("Content-Type", content_type), ("Content-Length", str(len(body)))] + list(extra))  # Set the HTTP response headers.
@@ -275,10 +277,10 @@ def app(environ, start_response):  # Main WSGI application served by Gunicorn.
         return respond(status, json.dumps(data).encode("utf-8"), "application/json; charset=utf-8")  # Serialize data safely.
 
     if path in ("/", "/health") and method == "GET":  # Provide the Render health check endpoint.
-        return json_response("200 OK", {"status": "ok", "service": "LinkDrop API", "version": "2", "source_mode": "all-public-https" if ALL_PUBLIC_SOURCES else "allowlist"})  # Confirm the server is reachable.
+        return json_response("200 OK", {"status": "ok", "service": "LinkDrop API", "version": "3", "source_mode": "all-public-https" if ALL_PUBLIC_SOURCES else "allowlist", "cors_mode": "all-origins" if ALLOW_ANY_ORIGIN else "allowlist"})  # Confirm the server is reachable.
     if path != "/api/download":  # Reject unknown API endpoints.
         return json_response("404 Not Found", {"error": "Endpoint not found."})  # Return a clear 404.
-    if origin and not allowed:  # Refuse requests from unapproved browser origins.
+    if origin and not allowed:  # Refuse other origins only when in explicit origin-allowlist mode.
         return json_response("403 Forbidden", {"error": "This website origin is not configured."})  # Protect the private API from other frontend origins.
     if method == "OPTIONS":  # Handle browser CORS preflight requests.
         return respond("204 No Content", b"", "text/plain")  # Approve only a previously validated origin.
