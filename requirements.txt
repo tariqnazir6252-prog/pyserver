@@ -1,0 +1,4 @@
+# Run the WSGI service on Render.
+gunicorn
+# Install the official Python media downloader.
+yt-dlp
