@@ -1,11 +1,14 @@
 """Private, Render-ready downloader API for authorized media testing."""  # Explain this service's purpose.
 
+import base64  # Encode a temporary proxy authentication credential.
 import collections  # Track download attempts for rate limiting.
 import hmac  # Compare credentials safely.
 import ipaddress  # Reject initially non-public network destinations.
 import json  # Read and return JSON API data.
 import mimetypes  # Determine the downloaded file's content type.
 import os  # Read server-only environment settings.
+import select  # Relay traffic through guarded HTTPS tunnels.
+import secrets  # Generate per-download proxy credentials.
 import signal  # Stop timed-out downloader processes.
 import socket  # Resolve the approved source hostname.
 import subprocess  # Launch the yt-dlp Python package with fixed options.
@@ -13,6 +16,8 @@ import sys  # Use the same Python interpreter as the server.
 import tempfile  # Isolate and clean up temporary media files.
 import threading  # Restrict concurrent requests.
 import time  # Track rate limits and download timeouts.
+from contextlib import contextmanager  # Cleanly start and stop the temporary proxy.
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # Provide the guarded local proxy.
 from pathlib import Path  # Handle files without trusting user-supplied paths.
 from urllib.parse import quote, urlsplit  # Validate source URLs and encode response filenames.
 
@@ -22,7 +27,8 @@ try:  # Parse optional individually issued friend credentials.
 except ValueError:  # Handle malformed administrator configuration.
     token_map = {}  # Fail closed for incorrectly configured friend credentials.
 TOKENS = [value for value in ([TOKEN] + (list(token_map.values()) if isinstance(token_map, dict) else [])) if isinstance(value, str) and len(value) >= 32]  # Accept only configured strong tokens.
-MEDIA_HOSTS = {host.strip().lower() for host in os.getenv("ALLOWED_MEDIA_HOSTS", "").split(",") if host.strip()}  # List exact authorized public source hostnames.
+MEDIA_HOSTS = {host.strip().lower() for host in os.getenv("ALLOWED_MEDIA_HOSTS", "").split(",") if host.strip()}  # Set ALL to allow public HTTPS source hosts or list exact hostnames.
+ALL_PUBLIC_SOURCES = "all" in MEDIA_HOSTS or "*" in MEDIA_HOSTS  # Enable broad public-source mode only when explicitly configured.
 ORIGINS = {origin.strip().rstrip("/") for origin in os.getenv("FRONTEND_ORIGIN", "").split(",") if origin.strip()}  # Allow only configured browser origins.
 if os.getenv("RENDER_EXTERNAL_URL"):  # Check whether Render supplied the service's own public URL.
     ORIGINS.add(os.environ["RENDER_EXTERNAL_URL"].rstrip("/"))  # Allow requests from the service origin when explicitly used there.
@@ -33,6 +39,137 @@ LOCK = threading.Lock()  # Keep rate-limit operations thread-safe.
 DOWNLOAD_SLOT = threading.BoundedSemaphore(1)  # Permit one active download at a time.
 ATTEMPTS = collections.deque()  # Store recent authenticated download attempts.
 
+
+# A request-scoped HTTPS proxy for normal yt-dlp network requests.
+
+MAX_PROXY_BYTES = 64 * 1024 * 1024  # Cap aggregate tunnel traffic per test job.
+
+
+def public_ipv4_addresses(host):  # Resolve a source hostname using IPv4 and reject special network destinations.
+    if not host or any(ord(ch) <= 32 for ch in host):  # Refuse malformed hostnames.
+        raise ValueError("Invalid hostname.")  # Stop unsafe input.
+    try:  # Resolve the hostname without initiating a connection to the media server.
+        answers = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)  # Restrict authorized egress to IPv4.
+    except OSError:  # Catch failed DNS resolution.
+        raise ValueError("Could not resolve a public IPv4 destination.") from None  # Return a clear error.
+    if not answers:  # Require at least one usable result.
+        raise ValueError("No public IPv4 destination found.")  # Reject unsupported hosts.
+    endpoints = []  # Prepare the list of checked IP address tuples.
+    for family, kind, proto, _, address in answers:  # Check all resolved IPv4 addresses.
+        ip = ipaddress.IPv4Address(address[0])  # Interpret the resolved IP address exactly.
+        if not ip.is_global or ip.is_multicast or ip.is_reserved or ip.is_unspecified:  # Deny private, loopback, link-local, shared and special destinations.
+            raise ValueError("Private or non-public network destinations are blocked.")  # Fail closed for mixed DNS answers.
+        endpoints.append((family, kind, proto, address))  # Keep the resolved address for DNS-pinned connections.
+    return endpoints  # Supply checked numeric endpoints only.
+
+
+def connect_public(host):  # Open a connection only to a validated, pinned public IPv4 address.
+    endpoints = public_ipv4_addresses(host)  # Revalidate DNS on every CONNECT request, including redirect destinations.
+    for family, kind, proto, address in endpoints:  # Try the checked IPv4 addresses for this hostname.
+        outgoing = socket.socket(family, kind, proto)  # Open a new TCP socket.
+        outgoing.settimeout(10)  # Limit individual connection attempts.
+        try:  # Connect to a numeric address rather than resolving the hostname again.
+            outgoing.connect(address)  # Connect only to the previously validated public IP.
+            return outgoing  # Return the pinned connection.
+        except OSError:  # Catch a failed network connection.
+            outgoing.close()  # Release the failed socket immediately.
+    raise OSError("Public source connection failed.")  # Refuse unreachable media sources.
+
+
+class GuardedProxyHandler(BaseHTTPRequestHandler):  # Handle authenticated HTTPS CONNECT requests.
+    protocol_version = "HTTP/1.1"  # Provide the protocol version expected by standard proxy clients.
+
+    def log_message(self, *_):  # Disable routine proxy logs containing media hostnames.
+        pass  # Keep requested source details out of the service logs.
+
+    def do_CONNECT(self):  # Open a guarded TLS tunnel to an approved public destination.
+        self.close_connection = True  # Do not reuse a tunnel after its transfer ends.
+        supplied = self.headers.get("Proxy-Authorization", "")  # Read the temporary proxy credential.
+        if not hmac.compare_digest(supplied.encode("utf-8"), self.server.proxy_auth.encode("utf-8")):  # Reject callers that do not possess this job's private proxy credential.
+            self.send_response(407, "Proxy Authentication Required")  # Request standard HTTP proxy authentication.
+            self.send_header("Proxy-Authenticate", 'Basic realm="LinkDrop"')  # Advertise the expected credential format.
+            self.send_header("Content-Length", "0")  # Send an empty authentication response.
+            self.end_headers()  # Finish the response.
+            return  # Do not create an outbound connection.
+        try:  # Validate the CONNECT authority and resolve its destination again.
+            parsed = urlsplit("//" + self.path)  # Parse the requested host and port.
+            if not parsed.hostname or parsed.port != 443 or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:  # Accept only HTTPS tunnels on port 443.
+                raise ValueError("Only public HTTPS connections are allowed.")  # Reject arbitrary ports and malformed authority values.
+            outgoing = connect_public(parsed.hostname)  # Connect to the newly validated and pinned IP address.
+        except (ValueError, OSError):  # Handle blocked destinations or unreachable hosts.
+            self.send_error(403, "Destination unavailable or blocked")  # Refuse the tunnel without exposing internal details.
+            return  # Never connect to an unsafe fallback address.
+        try:  # Relay encrypted bytes without intercepting TLS or disabling certificate verification.
+            self.send_response(200, "Connection Established")  # Inform yt-dlp that the HTTPS tunnel is ready.
+            self.end_headers()  # Finish the CONNECT handshake.
+            client = self.connection  # Reference the connecting local downloader socket.
+            client.settimeout(10)  # Prevent inactive clients from blocking forever.
+            while not self.server.stopping.is_set() and time.monotonic() < self.server.deadline:  # Stop when the download job ends.
+                readable, _, _ = select.select([client, outgoing], [], [], 1)  # Wait briefly for tunnel data in either direction.
+                for source in readable:  # Process every socket ready to send data.
+                    data = source.recv(65536)  # Read a bounded chunk.
+                    if not data:  # Stop when either peer closes the tunnel.
+                        return  # End the completed connection.
+                    with self.server.traffic_lock:  # Protect the shared job traffic counter.
+                        self.server.traffic += len(data)  # Account for traffic across every tunnel.
+                        if self.server.traffic > MAX_PROXY_BYTES:  # Enforce a hard aggregate traffic ceiling.
+                            self.server.stopping.set()  # Stop all network tunnels for this job.
+                            return  # Prevent further transfer.
+                    target = outgoing if source is client else client  # Find the opposite socket.
+                    target.sendall(data)  # Relay the encrypted bytes.
+        except (OSError, ValueError):  # Handle network disconnects and malformed socket states.
+            pass  # Let the media process report a failed transfer if applicable.
+        finally:  # Always close the remote socket.
+            outgoing.close()  # Release the pinned network connection.
+
+
+class GuardedProxyServer(ThreadingHTTPServer):  # Run an ephemeral proxy for one authenticated download job.
+    daemon_threads = True  # Avoid leaving the server process waiting for stale tunnel threads.
+
+    def __init__(self):  # Configure a new loopback-only proxy.
+        super().__init__(("127.0.0.1", 0), GuardedProxyHandler)  # Bind to an automatically assigned local port.
+        password = secrets.token_urlsafe(24)  # Create a cryptographically random per-job proxy password.
+        self.proxy_auth = "Basic " + base64.b64encode(("linkdrop:" + password).encode("utf-8")).decode("ascii")  # Configure standard HTTP proxy authentication.
+        self.proxy_url = "http://linkdrop:" + password + "@127.0.0.1:" + str(self.server_port)  # Provide the authenticated proxy URL to yt-dlp.
+        self.stopping = threading.Event()  # Track whether the job has finished or exceeded traffic limits.
+        self.deadline = time.monotonic() + MAX_SECONDS  # Set the lifetime of this job's network tunnels.
+        self.traffic = 0  # Track all transferred tunnel bytes.
+        self.traffic_lock = threading.Lock()  # Protect aggregate bandwidth accounting.
+        self.tunnel_slots = threading.BoundedSemaphore(12)  # Limit concurrent CONNECT requests for this job.
+
+    def get_request(self):  # Receive a connection to the loopback proxy.
+        connection, address = super().get_request()  # Accept the local socket.
+        connection.settimeout(10)  # Restrict idle handshake duration.
+        return connection, address  # Supply the request socket to the server.
+
+    def process_request(self, request, address):  # Limit the number of active proxy handlers.
+        if not self.tunnel_slots.acquire(blocking=False):  # Check the per-job connection budget.
+            self.shutdown_request(request)  # Close excess connections immediately.
+            return  # Avoid creating another handler thread.
+        try:  # Start the normal threaded handler.
+            super().process_request(request, address)  # Delegate handling to the HTTP server.
+        except Exception:  # Handle a failure before a request thread starts.
+            self.tunnel_slots.release()  # Return the admission slot.
+            raise  # Let the server record the unexpected internal exception.
+
+    def process_request_thread(self, request, address):  # Release the slot after a handler is done.
+        try:  # Run normal request handling.
+            super().process_request_thread(request, address)  # Service the authenticated tunnel.
+        finally:  # Always release the connection budget.
+            self.tunnel_slots.release()  # Permit another request.
+
+
+@contextmanager  # Supply a job-scoped network guard with automatic shutdown.
+def guarded_proxy():  # Start and stop a temporary proxy around one yt-dlp invocation.
+    with GuardedProxyServer() as proxy:  # Allocate the local-only listener.
+        worker = threading.Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)  # Prepare the proxy server thread.
+        worker.start()  # Start accepting guarded CONNECT requests.
+        try:  # Keep the proxy alive during processing.
+            yield proxy  # Supply the authenticated proxy configuration.
+        finally:  # Shut down every network tunnel after completion.
+            proxy.stopping.set()  # Signal active proxy handlers to exit.
+            proxy.shutdown()  # Stop accepting connections.
+            worker.join(timeout=2)  # Wait briefly for server-loop termination.
 
 def validate_url(value):  # Validate the initial source URL against the authorized host list.
     if not isinstance(value, str) or not 0 < len(value) <= 4096:  # Check the input type and size.
@@ -45,14 +182,9 @@ def validate_url(value):  # Validate the initial source URL against the authoriz
     host = (parsed.hostname or "").lower()  # Normalize hostname for an exact allowlist comparison.
     if parsed.scheme != "https" or not host or parsed.username or parsed.password or port not in (None, 443):  # Require ordinary HTTPS without embedded credentials.
         raise ValueError("Use an authorized public HTTPS media link.")  # Reject unexpected URL schemes and ports.
-    if not MEDIA_HOSTS or host not in MEDIA_HOSTS:  # Restrict access to explicitly approved source hosts.
+    if not ALL_PUBLIC_SOURCES and host not in MEDIA_HOSTS:  # Apply the exact allowlist unless ALL mode was explicitly selected.
         raise ValueError("This source hostname is not enabled by the project administrator.")  # Explain why the link is not allowed.
-    try:  # Resolve the submitted source host before launching the downloader.
-        addresses = socket.getaddrinfo(host, 443)  # Look up all DNS answers for the initial connection.
-        if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):  # Reject non-global initial addresses.
-            raise ValueError("Private network destinations are not allowed.")  # Reject internal network destinations.
-    except OSError:  # Handle DNS failures.
-        raise ValueError("Could not resolve this source hostname.") from None  # Report a usable error.
+    public_ipv4_addresses(host)  # Refuse private initial destinations; the proxy repeats the check for normal subsequent network requests.
     return parsed.geturl()  # Return the validated initial source URL.
 
 
@@ -83,11 +215,12 @@ def stop_process(process):  # Stop yt-dlp and any child processes on timeout.
 
 
 def download_media(url):  # Download a single authorized file with strict testing limits.
-    with tempfile.TemporaryDirectory(prefix="linkdrop-") as temporary:  # Create an isolated working directory.
+    with guarded_proxy() as proxy, tempfile.TemporaryDirectory(prefix="linkdrop-") as temporary:  # Create an isolated working directory.
         directory = Path(temporary)  # Convert the working directory to a pathlib object.
         command = [  # Build an argument list without accepting user-provided command flags.
             sys.executable, "-m", "yt_dlp",  # Execute the installed yt-dlp Python package.
-            "--ignore-config", "--no-cache-dir",  # Avoid local configuration or persistent downloader cache.
+            "--ignore-config", "--no-cache-dir", "--no-plugin-dirs",  # Avoid local configuration, persistent cache, and extra plugins.
+            "--proxy", proxy.proxy_url,  # Route normal yt-dlp network traffic through the guarded request-scoped proxy.
             "--no-playlist", "--playlist-end", "1",  # Restrict processing to one media item.
             "--format", "b[ext=mp4]/b",  # Prefer a single pre-merged MP4; allow another single-file format as fallback.
             "--max-filesize", str(MAX_BYTES),  # Limit downloads with a known media size.
@@ -96,16 +229,21 @@ def download_media(url):  # Download a single authorized file with strict testin
             "--output", str(directory / "%(title).100B [%(id).30B].%(ext)s"),  # Store files only under the temporary output path.
             "--", url,  # Treat the supplied URL as data, not command-line options.
         ]  # Finish constructing yt-dlp arguments.
-        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)  # Start the isolated media process.
+        child_env = {"PATH": os.defpath, "HOME": str(directory), "TMPDIR": str(directory), "LANG": "C.UTF-8", "PYTHONNOUSERSITE": "1", "HTTP_PROXY": proxy.proxy_url, "HTTPS_PROXY": proxy.proxy_url, "ALL_PROXY": proxy.proxy_url, "NO_PROXY": ""}  # Do not forward server credentials to the child and configure its standard proxy environment.
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd=directory, env=child_env)  # Start yt-dlp with a restricted environment and working directory.
         deadline = time.monotonic() + MAX_SECONDS  # Set the deadline for completing the operation.
         try:  # Watch for completion, timeouts, and oversized temporary files.
             while process.poll() is None:  # Continue until the child process exits.
+                if proxy.stopping.is_set():  # Check whether the job exceeded the aggregate proxy traffic limit.
+                    raise RuntimeError("The download exceeded the network traffic limit.")  # Stop excessive traffic.
                 if time.monotonic() >= deadline:  # Stop excessively long requests.
                     raise RuntimeError("The download exceeded the 90-second test limit.")  # Return a clear timeout error.
                 size = sum(item.stat().st_size for item in directory.iterdir() if item.is_file())  # Estimate current temporary file size.
                 if size > MAX_BYTES:  # Stop large outputs, including partial files.
                     raise RuntimeError("The file exceeds the 25 MiB test limit.")  # Reject oversized output.
                 time.sleep(0.25)  # Avoid a busy CPU loop while monitoring.
+            if proxy.stopping.is_set():  # Check for an interrupted tunnel even if the subprocess has exited.
+                raise RuntimeError("The download exceeded the network traffic limit.")  # Reject incomplete output.
             if process.returncode != 0:  # Verify successful yt-dlp execution.
                 raise RuntimeError("The source could not be downloaded. It may be unsupported or restricted.")  # Do not reveal internal process output.
             files = [item for item in directory.iterdir() if item.is_file() and not item.name.endswith((".part", ".ytdl", ".temp"))]  # Identify completed files.
@@ -137,7 +275,7 @@ def app(environ, start_response):  # Main WSGI application served by Gunicorn.
         return respond(status, json.dumps(data).encode("utf-8"), "application/json; charset=utf-8")  # Serialize data safely.
 
     if path in ("/", "/health") and method == "GET":  # Provide the Render health check endpoint.
-        return json_response("200 OK", {"status": "ok", "service": "LinkDrop API"})  # Confirm the server is reachable.
+        return json_response("200 OK", {"status": "ok", "service": "LinkDrop API", "version": "2", "source_mode": "all-public-https" if ALL_PUBLIC_SOURCES else "allowlist"})  # Confirm the server is reachable.
     if path != "/api/download":  # Reject unknown API endpoints.
         return json_response("404 Not Found", {"error": "Endpoint not found."})  # Return a clear 404.
     if origin and not allowed:  # Refuse requests from unapproved browser origins.
